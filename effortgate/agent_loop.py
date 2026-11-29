@@ -301,31 +301,68 @@ async def synthesize_response(
     return await litellm.acompletion(**kwargs)
 
 
+def format_sse_delta(
+    content: str,
+    model: str = "effortgate-agent",
+    role: Optional[str] = None,
+) -> str:
+    """Formats a text delta as an OpenAI-compatible SSE chat.completion.chunk event."""
+    delta: Dict[str, Any] = {"content": content}
+    if role is not None:
+        delta["role"] = role
+    payload = {
+        "id": "chatcmpl-effortgate-agent",
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+    }
+    return f"data: {json.dumps(payload)}\n\n"
+
+
 async def run_agent_loop(request_data: Dict[str, Any]) -> AsyncGenerator[str, None]:
     """
     Executes the AGENT tier structured Plan-and-Execute loop.
     1. Generate structured DAG plan via Planner.
-    2. Execute ready DAG steps sequentially with context chaining.
+    2. Execute ready DAG steps sequentially with context chaining, emitting live SSE progress.
     3. Synthesize and stream the unified final response via SSE.
     """
-    def emit_chunk(text: str) -> str:
-        return f"data: {json.dumps({'choices': [{'delta': {'content': text}}]})}\n\n"
+    model_name = str(request_data.get("model") or "effortgate-agent")
 
-    yield emit_chunk("[AGENT] Starting planning phase...\n")
+    yield format_sse_delta("[AGENT] Starting planning phase...\n", model=model_name, role="assistant")
 
     try:
         plan = await generate_plan(request_data)
-        yield emit_chunk(f"[AGENT] Plan created: {plan.goal} ({len(plan.steps)} steps)\n")
+        total_steps = len(plan.steps)
+        yield format_sse_delta(
+            f"[AGENT] Plan created: {plan.goal} ({total_steps} steps)\n",
+            model=model_name,
+        )
 
+        step_index = 0
         while not plan.is_complete():
             ready_steps = plan.get_ready_steps()
             if not ready_steps:
                 break
             for step in ready_steps:
-                yield emit_chunk(f"[AGENT] Executing {step.id}: {step.title}...\n")
-                await execute_step(step, plan, request_data)
+                step_index += 1
+                yield format_sse_delta(
+                    f"[Step {step_index}/{total_steps} Executing...] {step.title} ({step.phase.value})\n",
+                    model=model_name,
+                )
+                try:
+                    await execute_step(step, plan, request_data)
+                    yield format_sse_delta(
+                        f"[Step {step_index}/{total_steps} Complete] {step.title}\n",
+                        model=model_name,
+                    )
+                except Exception as step_exc:
+                    yield format_sse_delta(
+                        f"[Step {step_index}/{total_steps} Failed] {step.title}: {step_exc}\n",
+                        model=model_name,
+                    )
+                    raise
 
-        yield emit_chunk("[AGENT] Synthesizing final response...\n\n")
+        yield format_sse_delta("\n[AGENT] Synthesizing final response...\n\n", model=model_name)
         response = await synthesize_response(plan, request_data, stream=True)
         async for chunk in response:
             data = chunk.model_dump(exclude_unset=True)

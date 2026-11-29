@@ -221,7 +221,47 @@ async def test_run_agent_loop_end_to_end():
     joined = "".join(chunks)
     assert mock_call.await_count == 4
     assert "[AGENT] Plan created: Test end-to-end (2 steps)" in joined
-    assert "[AGENT] Executing step_1: Plan..." in joined
-    assert "[AGENT] Executing step_2: Verify..." in joined
+    assert "[Step 1/2 Executing...] Plan (plan)" in joined
+    assert "[Step 1/2 Complete] Plan" in joined
+    assert "[Step 2/2 Executing...] Verify (verification)" in joined
+    assert "[Step 2/2 Complete] Verify" in joined
     assert "Final unified response." in joined
+    assert "data: [DONE]" in joined
+
+    # Verify every emitted SSE chunk is valid JSON with OpenAI delta structure
+    for raw_line in chunks:
+        assert raw_line.startswith("data: ")
+        payload_str = raw_line[len("data: "):].strip()
+        if payload_str == "[DONE]":
+            continue
+        parsed = json.loads(payload_str)
+        assert "choices" in parsed
+        assert "delta" in parsed["choices"][0]
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_emits_step_failure_marker():
+    import json
+    from unittest.mock import AsyncMock, patch
+    from effortgate.agent_loop import run_agent_loop
+
+    plan_json = json.dumps({
+        "goal": "Failing step test",
+        "steps": [
+            {"id": "step_1", "title": "Broken step", "phase": "action", "instruction": "Fail", "depends_on": []},
+        ],
+    })
+    responses = [
+        {"choices": [{"message": {"content": plan_json}}]},
+        RuntimeError("Upstream timeout"),
+    ]
+    req = {"model": "anthropic/claude-3-5-sonnet", "messages": [{"role": "user", "content": "Trigger failure"}]}
+
+    with patch("effortgate.agent_loop.litellm.acompletion", new=AsyncMock(side_effect=responses)):
+        chunks = [c async for c in run_agent_loop(req)]
+
+    joined = "".join(chunks)
+    assert "[Step 1/1 Executing...] Broken step (action)" in joined
+    assert "[Step 1/1 Failed] Broken step: Upstream timeout" in joined
+    assert "agent_internal_error" in joined
     assert "data: [DONE]" in joined
