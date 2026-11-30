@@ -265,3 +265,51 @@ async def test_agent_loop_emits_step_failure_marker():
     assert "[Step 1/1 Failed] Broken step: Upstream timeout" in joined
     assert "agent_internal_error" in joined
     assert "data: [DONE]" in joined
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_timeout_boundary():
+    import asyncio
+    import json
+    from unittest.mock import patch
+    from effortgate.agent_loop import run_agent_loop
+
+    async def slow_acompletion(**kwargs):
+        await asyncio.sleep(0.5)
+        return {"choices": [{"message": {"content": "{}"}}]}
+
+    req = {"model": "anthropic/claude-3-5-sonnet", "messages": [{"role": "user", "content": "Slow task"}]}
+
+    with patch("effortgate.agent_loop.litellm.acompletion", side_effect=slow_acompletion):
+        chunks = [c async for c in run_agent_loop(req, timeout_seconds=0.05)]
+
+    joined = "".join(chunks)
+    assert "Timed out after 0.05s" in joined
+    assert "agent_timeout_error" in joined
+    assert '"code": "504"' in joined
+    assert "data: [DONE]" in joined
+
+
+@pytest.mark.asyncio
+async def test_agent_loop_enforces_max_steps_cap_via_fallback():
+    import json
+    from unittest.mock import AsyncMock, patch
+    from effortgate.agent_loop import generate_plan
+
+    # Planner attempts to return 7 steps (exceeds max_steps=5 cap)
+    oversized_plan = json.dumps({
+        "goal": "Runaway plan",
+        "steps": [
+            {"id": f"step_{i}", "title": f"S{i}", "phase": "action", "instruction": f"Do {i}", "depends_on": []}
+            for i in range(1, 8)
+        ],
+    })
+    mock_resp = {"choices": [{"message": {"content": oversized_plan}}]}
+    req = {"model": "anthropic/claude-3-5-sonnet", "messages": [{"role": "user", "content": "Big task"}]}
+
+    with patch("effortgate.agent_loop.litellm.acompletion", new=AsyncMock(return_value=mock_resp)):
+        plan = await generate_plan(req, max_steps=5)
+
+    # Oversized plan fails validate_dag() and safely falls back to 2-step plan
+    assert len(plan.steps) == 2
+    assert len(plan.steps) <= 5

@@ -1,11 +1,16 @@
+import asyncio
 import json
 import logging
+import time
 from enum import Enum
 from typing import AsyncGenerator, Dict, Any, List, Optional, Set
 from pydantic import BaseModel, Field
 import litellm
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_STEPS = 5
+DEFAULT_TIMEOUT_SECONDS = 120.0
 
 
 class StepStatus(str, Enum):
@@ -319,19 +324,36 @@ def format_sse_delta(
     return f"data: {json.dumps(payload)}\n\n"
 
 
-async def run_agent_loop(request_data: Dict[str, Any]) -> AsyncGenerator[str, None]:
+async def run_agent_loop(
+    request_data: Dict[str, Any],
+    max_steps: int = DEFAULT_MAX_STEPS,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+) -> AsyncGenerator[str, None]:
     """
-    Executes the AGENT tier structured Plan-and-Execute loop.
-    1. Generate structured DAG plan via Planner.
-    2. Execute ready DAG steps sequentially with context chaining, emitting live SSE progress.
-    3. Synthesize and stream the unified final response via SSE.
+    Executes the AGENT tier structured Plan-and-Execute loop with safety boundaries.
+    1. Enforce max_steps cap and overall execution timeout deadline.
+    2. Generate structured DAG plan via Planner.
+    3. Execute ready DAG steps sequentially with context chaining, emitting live SSE progress.
+    4. Synthesize and stream the unified final response via SSE.
     """
     model_name = str(request_data.get("model") or "effortgate-agent")
+    effective_max_steps = max(1, min(int(request_data.get("max_agent_steps", max_steps)), DEFAULT_MAX_STEPS))
+    effective_timeout = max(0.01, float(request_data.get("agent_timeout_seconds", timeout_seconds)))
+    deadline = time.monotonic() + effective_timeout
+
+    def remaining_time() -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise asyncio.TimeoutError(f"Agent execution exceeded {effective_timeout}s timeout.")
+        return rem
 
     yield format_sse_delta("[AGENT] Starting planning phase...\n", model=model_name, role="assistant")
 
     try:
-        plan = await generate_plan(request_data)
+        plan = await asyncio.wait_for(
+            generate_plan(request_data, max_steps=effective_max_steps),
+            timeout=remaining_time(),
+        )
         total_steps = len(plan.steps)
         yield format_sse_delta(
             f"[AGENT] Plan created: {plan.goal} ({total_steps} steps)\n",
@@ -344,17 +366,28 @@ async def run_agent_loop(request_data: Dict[str, Any]) -> AsyncGenerator[str, No
             if not ready_steps:
                 break
             for step in ready_steps:
+                if step_index >= effective_max_steps:
+                    raise RuntimeError(f"Safety boundary reached: exceeded max {effective_max_steps} steps.")
                 step_index += 1
                 yield format_sse_delta(
                     f"[Step {step_index}/{total_steps} Executing...] {step.title} ({step.phase.value})\n",
                     model=model_name,
                 )
                 try:
-                    await execute_step(step, plan, request_data)
+                    await asyncio.wait_for(
+                        execute_step(step, plan, request_data),
+                        timeout=remaining_time(),
+                    )
                     yield format_sse_delta(
                         f"[Step {step_index}/{total_steps} Complete] {step.title}\n",
                         model=model_name,
                     )
+                except asyncio.TimeoutError:
+                    yield format_sse_delta(
+                        f"[Step {step_index}/{total_steps} Timed Out] {step.title}\n",
+                        model=model_name,
+                    )
+                    raise
                 except Exception as step_exc:
                     yield format_sse_delta(
                         f"[Step {step_index}/{total_steps} Failed] {step.title}: {step_exc}\n",
@@ -363,11 +396,22 @@ async def run_agent_loop(request_data: Dict[str, Any]) -> AsyncGenerator[str, No
                     raise
 
         yield format_sse_delta("\n[AGENT] Synthesizing final response...\n\n", model=model_name)
-        response = await synthesize_response(plan, request_data, stream=True)
+        response = await asyncio.wait_for(
+            synthesize_response(plan, request_data, stream=True),
+            timeout=remaining_time(),
+        )
         async for chunk in response:
+            if time.monotonic() > deadline:
+                raise asyncio.TimeoutError(f"Agent execution exceeded {effective_timeout}s timeout during streaming.")
             data = chunk.model_dump(exclude_unset=True)
             yield f"data: {json.dumps(data)}\n\n"
 
+        yield "data: [DONE]\n\n"
+    except asyncio.TimeoutError as te:
+        logger.error(f"Agent execution timed out: {te}")
+        yield format_sse_delta(f"\n[AGENT] Timed out after {effective_timeout}s.\n", model=model_name)
+        error_msg = {"error": {"message": f"Agent execution timed out after {effective_timeout}s", "type": "agent_timeout_error", "param": None, "code": "504"}}
+        yield f"data: {json.dumps(error_msg)}\n\n"
         yield "data: [DONE]\n\n"
     except Exception as e:
         logger.error(f"Error in agent execution: {str(e)}")
